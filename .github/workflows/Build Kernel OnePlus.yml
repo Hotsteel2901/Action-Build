@@ -1149,6 +1149,105 @@ jobs:
             fi
           fi
 
+          # 兼容修复 LyraVoid/FinaSU#128（v2.2.0 d98db124 新增的 feature/path_hide.c 与 susfs4ksu 存在接口失配）：
+          # 1) 声明并调用了 susfs4ksu 中不存在的 susfs_is_fuse_dirent_sus_path()，导致 vmlinux 链接报 undefined symbol；
+          # 2) Linux 6.6+ 误将 susfs_is_inode_sus_path() 声明/调用为 2 参 (idmap, inode)，而 susfs4ksu 为 1 参 (inode)；
+          # 3) 兼容旧版 5.10 内核缺少 RESOLVE_CACHED/LOOKUP_CACHED 宏。
+          # 若上游后续修复或 SUSFS 提供对应符号，本段会自动跳过。
+          FINASU_PATH_HIDE="${KSU_DIR:-}/kernel/feature/path_hide.c"
+          [ -f "$FINASU_PATH_HIDE" ] || FINASU_PATH_HIDE="drivers/kernelsu/feature/path_hide.c"
+          if [ -f "$FINASU_PATH_HIDE" ]; then
+            python3 - "$FINASU_PATH_HIDE" fs/susfs.c include/linux/susfs.h <<'FINAPH_EOF'
+          import os
+          import re
+          import sys
+
+          ph_path, susfs_c_path, susfs_h_path = sys.argv[1:4]
+          src = open(ph_path, encoding="utf-8").read()
+          susfs_c = open(susfs_c_path, encoding="utf-8").read() if os.path.isfile(susfs_c_path) else ""
+          susfs_h = open(susfs_h_path, encoding="utf-8").read() if os.path.isfile(susfs_h_path) else ""
+          changed = False
+
+          # 1) susfs_is_fuse_dirent_sus_path 缺失实现 -> 本地 static inline 返回 false
+          if (
+              susfs_c
+              and re.search(r"\bextern\b[^\n]*\bsusfs_is_fuse_dirent_sus_path\b", src)
+              and "susfs_is_fuse_dirent_sus_path" not in susfs_c
+              and "susfs_is_fuse_dirent_sus_path" not in susfs_h
+          ):
+              src, n = re.subn(
+                  r"^[ \t]*extern[ \t]+bool[ \t]+susfs_is_fuse_dirent_sus_path\s*\(\s*struct\s+super_block\s*\*\s*(\w+)\s*,\s*u64\s+(\w+)\s*\)\s*;",
+                  (
+                      "/* Compat fallback (LyraVoid/FinaSU#128): susfs4ksu does not define this helper. */\n"
+                      "static inline bool susfs_is_fuse_dirent_sus_path(struct super_block *\\1, u64 \\2)\n"
+                      "{\n"
+                      "\t(void)\\1;\n"
+                      "\t(void)\\2;\n"
+                      "\treturn false;\n"
+                      "}"
+                  ),
+                  src,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              if n != 1:
+                  print("❌ path_hide.c 兼容修补失败: 未能匹配 extern susfs_is_fuse_dirent_sus_path")
+                  sys.exit(19)
+              changed = True
+              print("✅ 已为 FinaSU path_hide.c 补齐 susfs_is_fuse_dirent_sus_path 本地实现（LyraVoid/FinaSU#128）")
+
+          # 2) susfs_is_inode_sus_path 6.6+ 签名对齐（susfs4ksu 实际为单参数 struct inode *）
+          if (
+              susfs_c
+              and re.search(r"\bbool\s+susfs_is_inode_sus_path\s*\(\s*struct\s+inode\s*\*\s*\w+\s*\)", susfs_c)
+              and "susfs_is_inode_sus_path(struct mnt_idmap" in src
+          ):
+              src, n_decl = re.subn(
+                  r"#if LINUX_VERSION_CODE >= KERNEL_VERSION\(6, 6, 0\)\n"
+                  r"extern bool susfs_is_inode_sus_path\(struct mnt_idmap \*idmap, struct inode \*inode\);\n"
+                  r"#else\n"
+                  r"extern bool susfs_is_inode_sus_path\(struct inode \*inode\);\n"
+                  r"#endif",
+                  "extern bool susfs_is_inode_sus_path(struct inode *inode);",
+                  src,
+                  count=1,
+              )
+              src, n_call = re.subn(
+                  r"#if LINUX_VERSION_CODE >= KERNEL_VERSION\(6, 6, 0\)\n"
+                  r"([ \t]*)hidden = susfs_is_inode_sus_path\(file_mnt_idmap\(dir\), inode\);\n"
+                  r"#else\n"
+                  r"[ \t]*hidden = susfs_is_inode_sus_path\(inode\);\n"
+                  r"#endif",
+                  r"\1hidden = susfs_is_inode_sus_path(inode);",
+                  src,
+                  count=1,
+              )
+              if (n_decl, n_call) != (1, 1):
+                  print(f"❌ path_hide.c susfs_is_inode_sus_path 签名对齐失败: counts={(n_decl, n_call)}")
+                  sys.exit(19)
+              changed = True
+              print("✅ 已将 FinaSU path_hide.c 的 susfs_is_inode_sus_path 签名对齐为单参数（适配 6.6+）")
+
+          # 3) 旧版 5.10 内核缺少 RESOLVE_CACHED / LOOKUP_CACHED 宏保护
+          if "LOOKUP_CACHED" in src and "defined(LOOKUP_CACHED)" not in src:
+              src, n_cached = re.subn(
+                  r"^([ \t]*if \(how->resolve & RESOLVE_CACHED\)\n[ \t]*lookup \|= LOOKUP_CACHED;)$",
+                  "#if defined(RESOLVE_CACHED) && defined(LOOKUP_CACHED)\n\\1\n#endif",
+                  src,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              if n_cached == 1:
+                  changed = True
+                  print("✅ 已为 FinaSU path_hide.c 的 RESOLVE_CACHED/LOOKUP_CACHED 添加宏保护")
+
+          if changed:
+              open(ph_path, "w", encoding="utf-8").write(src)
+          else:
+              print("✅ FinaSU path_hide.c 无需额外 SUSFS 兼容修补")
+          FINAPH_EOF
+          fi
+
           if [ "$KMI" == "android13-5.15" ] && [ "$SUBLEVEL" -lt 123 ]; then
             echo "修复内核版本为5.15.0~5.15.123仅支持旧版C库造成的一些bug"
             cp "${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches/fix_5.15.legacy" ./fix_5.15.legacy.patch
