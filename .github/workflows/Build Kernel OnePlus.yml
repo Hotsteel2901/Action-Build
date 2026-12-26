@@ -93,6 +93,18 @@ on:
         description: "动态清单仓库所有者//Manifest repository owner"
         required: true
         default: "Numbersf"
+      ACE3PRO_PIN:
+        type: choice
+        description: "Ace 3 Pro(PJX110)内核源码锚定版本//Pin Ace 3 Pro(PJX110) kernel source snapshot (off = follow upstream head)"
+        required: false
+        default: "16.0.5.701"
+        options:
+          - "16.0.5.701"
+          - "16.0.5.1001"
+          - "16.0.3.501"
+          - "16.0.1.301"
+          - "off"
+          - "latest"
       BUILD_TIME:
         type: string
         description: "自定义构建时间(输入F使用UTCT或-1关闭)//Custom build time (Enter F to use UTCT, or -1 to disable)"
@@ -161,6 +173,11 @@ on:
         type: boolean
         description: "是否添加轻量级Linux容器支持(DroidSpaces)？//Add lightweight Linux container support (DroidSpaces)?"
         required: true
+        default: false
+      DS_LIMITS:
+        type: boolean
+        description: "DroidSpaces 资源限制(CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS，即 --cpus / --pids-limit)。会改 kABI，必须同时刷重编的 vendor 模块，否则开机重启//DroidSpaces CPU/PID limits; changes kABI, requires rebuilt vendor modules or the device bootloops"
+        required: false
         default: false
       RE_KERNEL:
         type: boolean
@@ -362,6 +379,7 @@ jobs:
           echo "Selected ANDROID_VERSION: ${{ env.ANDROID_VERSION }}"
           echo "Selected BUILD_METHOD: ${{ env.BUILD_METHOD }}"
           echo "Selected FILE: ${{ github.event.inputs.FILE }}"
+          echo "Selected ACE3PRO_PIN: ${{ github.event.inputs.ACE3PRO_PIN }}"
           echo "Selected SUSFS_CI: ${{ github.event.inputs.SUSFS_CI }}"
           if [ "${{ github.event.inputs.SUSFS_CI }}" != "N/A" ]; then
             echo "::warning title=SUSFS Not Required::当前管理器已自带附加模块，无需启用 SUSFS 模块，强制启用可能导致不开机。"
@@ -382,6 +400,7 @@ jobs:
           echo "Selected SCHED_HMBIRD: ${{ github.event.inputs.SCHED_HMBIRD }}"
           echo "Selected UNICODE_BYPASS: ${{ github.event.inputs.UNICODE_BYPASS }}"
           echo "Selected DROID_SPACES: ${{ github.event.inputs.DROID_SPACES }}"
+          echo "Selected DS_LIMITS: ${{ github.event.inputs.DS_LIMITS }}"
           echo "Selected RE_KERNEL: ${{ github.event.inputs.RE_KERNEL }}"
           echo "Selected LZ4_UPDATE: ${{ github.event.inputs.LZ4_UPDATE }}"
           echo "Custom BUILD_TIME: $BUILD_TIME"
@@ -396,11 +415,22 @@ jobs:
 
       - name: Create and Enable 3G Swap
         run: |
+          CUR_SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
+          if [ "${CUR_SWAP_MB:-0}" -ge 3000 ]; then
+            echo "✅ Swap 已就绪（${CUR_SWAP_MB} MiB），跳过重建"
+            free -h
+            exit 0
+          fi
           sudo swapoff -a
-          sudo fallocate -l 3G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          SWAP_PATH="/swapfile"
+          ROOT_AVAIL_MB=$(df -BM --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "${ROOT_AVAIL_MB:-0}" -lt 3584 ] && [ -d "${GITHUB_WORKSPACE:-}" ]; then
+            SWAP_PATH="${GITHUB_WORKSPACE}/.swapfile"
+          fi
+          sudo fallocate -l 3G "$SWAP_PATH"
+          sudo chmod 600 "$SWAP_PATH"
+          sudo mkswap "$SWAP_PATH"
+          sudo swapon "$SWAP_PATH"
           free -h
 
       - name: Set Cache Environment
@@ -492,6 +522,7 @@ jobs:
       - name: Initialize Repo and Sync
         env:
           FILE: ${{ github.event.inputs.FILE }}
+          ACE3PRO_PIN: ${{ github.event.inputs.ACE3PRO_PIN }}
         run: |
           cd kernel_workspace
           mkdir -p .repo/manifests
@@ -501,6 +532,99 @@ jobs:
           echo "使用$MANIFEST_REPO/$MANIFEST_REPO_NAME($MANIFEST_BRANCH)初始化仓库..."
           repo init -u "$BASE_URL" -b "$MANIFEST_BRANCH" -m "${FILE}.xml" --depth=1 --no-clone-bundle --no-tags
           sed -i -e '/prebuilts\/asuite"/{/ks-kernel\.lnx\.5\.0\.r3-rel/d}' -e '/tools\/tradefederation\/prebuilts"/{/ks-kernel\.lnx\.5\.0\.r3-rel/d}' ".repo/manifests/${FILE}.xml"
+          # ===== Ace 3 Pro(PJX110) 源码锚定 =====
+          # OnePlusOSS 的 sm8650 分支是浮动分支（每次固件发布会强推分支头），
+          # 源码比手机固件新时，内核与设备上的 dtbo/vendor_dlkm 对不上，会开机即 panic。
+          # 注意：maximize-build-space 会把 $GITHUB_WORKSPACE 整个挂到新的 LVM 卷上，
+          # checkout 出来的 pins/ 在挂载后不可见，所以锚定数据必须内联在这里。
+          PIN_LABEL="${ACE3PRO_PIN:-16.0.5.701}"
+          {
+            echo "PIN_LABEL=$PIN_LABEL"
+            echo "PIN_MODE=pending"
+          } >> "$GITHUB_ENV"
+          if [ "$PIN_LABEL" = "off" ] || [ "$PIN_LABEL" = "latest" ]; then
+            echo "⏸️ ACE3PRO_PIN=$PIN_LABEL：本次不锚定，跟随上游分支头"
+            echo "PIN_MODE=off" >> "$GITHUB_ENV"
+          elif [ "$FILE" != "oneplus_ace3_pro_b" ]; then
+            echo "ℹ️ $FILE 不是 Ace 3 Pro，跳过锚定"
+            echo "PIN_MODE=skip" >> "$GITHUB_ENV"
+          else
+            PIN_ROW=$(awk -F'|' -v f="$FILE" -v v="$PIN_LABEL" '$1==f && $2==v {print $3" "$4" "$5; exit}' <<'PINEOF'
+          oneplus_ace3_pro_b|16.0.5.701|ec062d02a5cf7ca54774688e5e8c2173384821e9|5e045379355ef8fe46fb42d7a7678a944619d703|ea5a605692c5955a77eee8e9e1ca6ad548a3b388
+          oneplus_ace3_pro_b|16.0.5.1001|5c8c927af4bd98f35e4d0bfd5a2d1fdba30f3b56|3ce62e9b9534b4cac64300b91a7ead2b0deda495|a7ab73a78d71452a1f3bd4c04e2f8aa9ea4ea014
+          oneplus_ace3_pro_b|16.0.3.501|5e3b484617a534fe20ef328066b989c749c28a06|28dfd4250f8140c53abaef3abd37cb018f7b2b4c|c1668441c735a9d259be38625389fec44c689502
+          oneplus_ace3_pro_b|16.0.1.301|42dabfb17471c1cec48892fe955d6c1727409bc1|17bbd4191841ae360c4cd3dc6020454f6f414b03|7c994299927423bdfdcda2b73af8705499d26bfb
+          PINEOF
+          )
+            if [ -z "$PIN_ROW" ]; then
+              echo "❌ pins 表里没有 $FILE @ $PIN_LABEL"
+              echo "   可选: 16.0.5.701 / 16.0.5.1001 / 16.0.3.501 / 16.0.1.301 / off / latest"
+              exit 15
+            fi
+            read -r PIN_COMMON PIN_MSM PIN_DT <<< "$PIN_ROW"
+            python3 - ".repo/manifests/${FILE}.xml" "$PIN_COMMON" "$PIN_MSM" "$PIN_DT" <<'PYEOF' || { echo "❌ 源码锚定失败"; exit 14; }
+          import re
+          import sys
+
+          TARGETS = (
+              ("android_kernel_common_oneplus_sm8650", "common", 0),
+              ("android_kernel_oneplus_sm8650", "msm-kernel", 1),
+              ("android_kernel_modules_and_devicetree_oneplus_sm8650", "devicetree", 2),
+          )
+
+
+          def replace_once(text, name, sha):
+              pattern = re.compile(
+                  r'(<project\b[^>]*\bname="' + re.escape(name) + r'"[^>]*\brevision=")([^"]*)(")'
+              )
+              text, count = pattern.subn(lambda m: m.group(1) + sha + m.group(3), text, count=1)
+              if count:
+                  return text, count
+              pattern = re.compile(
+                  r'(<project\b[^>]*\brevision=")([^"]*)("[^>]*\bname="' + re.escape(name) + r'")'
+              )
+              return pattern.subn(lambda m: m.group(1) + sha + m.group(3), text, count=1)
+
+
+          def main():
+              path, common_sha, msm_sha, dt_sha = sys.argv[1:5]
+              shas = [common_sha, msm_sha, dt_sha]
+              text = open(path, encoding="utf-8").read()
+              missing = []
+              for name, label, idx in TARGETS:
+                  text, count = replace_once(text, name, shas[idx])
+                  print("  [%s] %s -> %s (matched=%d)" % (label, name, shas[idx][:12], count))
+                  if count != 1:
+                      missing.append(name)
+              if missing:
+                  print("ERROR: 以下 project 没能锚定: " + ", ".join(missing))
+                  return 2
+              open(path, "w", encoding="utf-8").write(text)
+              return 0
+
+
+          raise SystemExit(main())
+          PYEOF
+            {
+              echo "PIN_COMMON=$PIN_COMMON"
+              echo "PIN_MSM=$PIN_MSM"
+              echo "PIN_DT=$PIN_DT"
+              echo "PIN_MODE=pinned"
+            } >> "$GITHUB_ENV"
+            echo "📌 $FILE 源码已锚定到 $PIN_LABEL（PIN_MODE=pinned）："
+            echo "   common=${PIN_COMMON:0:12} msm=${PIN_MSM:0:12} devicetree=${PIN_DT:0:12}"
+            {
+              echo "### 📌 Ace 3 Pro 源码锚定"
+              echo ""
+              echo "| 仓库 | revision |"
+              echo "|---|---|"
+              echo "| common | \`$PIN_COMMON\` |"
+              echo "| msm-kernel | \`$PIN_MSM\` |"
+              echo "| devicetree | \`$PIN_DT\` |"
+              echo ""
+              echo "固件标签：\`$PIN_LABEL\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           repo sync -c -j$(nproc) --no-clone-bundle --no-tags --force-sync
 
           KERNEL_REPOS=""
@@ -531,9 +655,117 @@ jobs:
             sed -i 's/if check_defconfig == None:/if False:  # check_defconfig == None:/' kernel_platform/build/kernel/kleaf/common_kernels.bzl
           fi
 
+      - name: Verify Ace 3 Pro Pin
+        if: ${{ startsWith(github.event.inputs.FILE, 'oneplus_ace3_pro') }}
+        env:
+          FILE: ${{ github.event.inputs.FILE }}
+          ACE3PRO_PIN: ${{ github.event.inputs.ACE3PRO_PIN }}
+        run: |
+          cd kernel_workspace
+          MODE="${PIN_MODE:-}"
+          DESIRED="${PIN_LABEL:-${ACE3PRO_PIN:-16.0.5.701}}"
+          echo "🔎 锚定状态: FILE=$FILE  ACE3PRO_PIN=${ACE3PRO_PIN:-16.0.5.701}  PIN_MODE=${MODE:-<未写入>}"
+
+          if [ "$MODE" = "off" ]; then
+            echo "⏸️ 本次已关闭源码锚定（PIN_MODE=off），跟随上游分支头，跳过校验"
+            echo "> ⏸️ Ace 3 Pro 源码锚定已关闭，本次跟随上游分支头（未固定固件快照）" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$MODE" != "pinned" ]; then
+            if [ "$FILE" = "oneplus_ace3_pro_b" ]; then
+              echo "❌ 期望锚定到 $DESIRED，但 PIN_MODE=${MODE:-<未写入>}：锚定步骤没有生效"
+              echo "   确实想跟随上游分支头，请把 ACE3PRO_PIN 选 off 或 latest"
+              exit 16
+            fi
+            echo "ℹ️ $FILE 不是 oneplus_ace3_pro_b（锚定只覆盖 _b），跳过校验"
+            exit 0
+          fi
+
+          if [ -z "${PIN_COMMON:-}" ] || [ -z "${PIN_MSM:-}" ] || [ -z "${PIN_DT:-}" ]; then
+            echo "❌ PIN_MODE=pinned 但 SHA 不完整: COMMON='${PIN_COMMON:-}' MSM='${PIN_MSM:-}' DT='${PIN_DT:-}'"
+            exit 16
+          fi
+
+          failed=0
+          switched=0
+          verify_pin() {
+            local dir="$1" want="$2" label="$3" cur="" remote=""
+            if [ ! -e "$dir/.git" ]; then
+              echo "❌ $label: 缺少 $dir/.git，无法确认源码版本"
+              failed=1
+              return 1
+            fi
+            cur=$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)
+            if [ "$cur" = "$want" ]; then
+              echo "✅ $label 锚定生效: $(git -C "$dir" log -1 --format='%h %s' 2>/dev/null || echo "${cur:0:12}")"
+              return 0
+            fi
+            echo "⚠️ $label 实际 ${cur:0:12} ≠ 期望 ${want:0:12}，强制切回"
+            remote=$(git -C "$dir" remote | head -n1)
+            remote="${remote:-origin}"
+            if git -C "$dir" fetch --depth=1 "$remote" "$want" && git -C "$dir" checkout --detach -f "$want"; then
+              cur=$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)
+              if [ "$cur" = "$want" ]; then
+                echo "✅ $label 已切回: $(git -C "$dir" log -1 --format='%h %s' 2>/dev/null || echo "${cur:0:12}")"
+                switched=1
+                return 0
+              fi
+            fi
+            echo "❌ $label 切回失败（期望 $want，当前 ${cur:-unknown}）"
+            failed=1
+            return 1
+          }
+          verify_pin "kernel_platform/common" "$PIN_COMMON" "common" || true
+          verify_pin "kernel_platform/msm-kernel" "$PIN_MSM" "msm-kernel" || true
+          verify_pin "." "$PIN_DT" "modules_and_devicetree" || true
+
+          if [ "$failed" -ne 0 ]; then
+            echo "❌ 源码锚定校验失败，已中止（不要用错误源码继续编译）"
+            exit 16
+          fi
+
+          # 若触发了强制切回，重新清理 ABI 保护与 check_defconfig（checkout -f 会恢复被删改的追踪文件）
+          if [ "$switched" -ne 0 ]; then
+            for dir in kernel_platform/common kernel_platform/msm-kernel; do
+              if [ -e "$dir/BUILD.bazel" ]; then
+                sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' "$dir/BUILD.bazel"
+              fi
+              rm -f "$dir/android/abi_gki_protected_exports_"* 2>/dev/null || true
+            done
+            if [ -f kernel_platform/common/build.config.gki ] && grep -q 'check_defconfig' kernel_platform/common/build.config.gki; then
+              sed -i 's/check_defconfig//' kernel_platform/common/build.config.gki
+            fi
+          fi
+
+          COMMON_HEAD=$(git -C kernel_platform/common rev-parse HEAD 2>/dev/null || echo n/a)
+          MSM_HEAD=$(git -C kernel_platform/msm-kernel rev-parse HEAD 2>/dev/null || echo n/a)
+          DT_HEAD=$(git -C . rev-parse HEAD 2>/dev/null || echo n/a)
+          COMMON_SUBJ=$(git -C kernel_platform/common log -1 --format='%s' 2>/dev/null || echo n/a)
+          MSM_SUBJ=$(git -C kernel_platform/msm-kernel log -1 --format='%s' 2>/dev/null || echo n/a)
+          DT_SUBJ=$(git -C . log -1 --format='%s' 2>/dev/null || echo n/a)
+          {
+            echo "### ✅ Ace 3 Pro 源码锚定校验通过（$DESIRED）"
+            echo ""
+            echo "| 仓库 | HEAD | 提交说明 |"
+            echo "|---|---|---|"
+            echo "| common | \`$COMMON_HEAD\` | $COMMON_SUBJ |"
+            echo "| msm-kernel | \`$MSM_HEAD\` | $MSM_SUBJ |"
+            echo "| devicetree | \`$DT_HEAD\` | $DT_SUBJ |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "✅ 锚定校验通过：common=$COMMON_HEAD msm=$MSM_HEAD dt=$DT_HEAD"
+
       - name: Kernel Version Handling
         run: |
           cd kernel_workspace/kernel_platform
+          # 修复 sm8650 Android 16 源码（如 16.0.5.1001）block/blk-mq.c 重复导出 test_task_ux，
+          # 避免与第一阶段模块 oplus_bsp_sched_assist.ko 冲突导致开机即崩（OnePlusOSS#42 / Action-Build#303）
+          if [ "${CPU:-}" = "sm8650" ] && [ "${ANDROID_SHORT_VERSION:-}" = "16" ] && [ -f ./common/block/blk-mq.c ]; then
+            if grep -q '^[[:space:]]*EXPORT_SYMBOL_GPL(test_task_ux);' ./common/block/blk-mq.c; then
+              sed -i '/^[[:space:]]*EXPORT_SYMBOL_GPL(test_task_ux);/d' ./common/block/blk-mq.c
+              echo "✅ 已移除 common/block/blk-mq.c 中重复导出的 EXPORT_SYMBOL_GPL(test_task_ux)"
+            fi
+          fi
           # 获取内核 Android 版本号(KANDROID_VERSION)以及内核版本号(KERNEL_VERSION 2位)
           for f in ./common/build.config.constants ./common/build.config.common; do
             if [ -f "$f" ]; then
@@ -860,6 +1092,61 @@ jobs:
 
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
             kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" apply "$PWD"
+            # 防护 simonpunk/susfs4ksu!28（SUS_TYPE_HLIST 缺 type_value 导致 10-bit 哈希碰撞误杀合法 SELinux 类型，
+            # 使桌面/系统应用 setcon 返回 -EINVAL -> SIGABRT 无限停止运行；防止回退 SUSFS_META 或旧分支复发）
+            if [ -f fs/susfs.c ]; then
+              python3 - fs/susfs.c <<'SUSFSEOF'
+          import re
+          import sys
+
+          path = sys.argv[1]
+          src = open(path, encoding="utf-8").read()
+          m = re.search(r'struct st_susfs_sus_type_hlist\s*\{[^}]*\};', src)
+          if not m:
+              sys.exit(0)
+          if "type_value" in m.group(0):
+              print("✅ SUSFS SUS_TYPE_HLIST 已包含 type_value 精确比对")
+              sys.exit(0)
+
+          print("⚠️ 检测到旧版 SUSFS SUS_TYPE_HLIST 缺少 type_value（哈希碰撞会导致桌面不停停止运行），自动修补...")
+          orig = src
+          src, n1 = re.subn(
+              r'(struct st_susfs_sus_type_hlist\s*\{\s*struct hlist_node\s+node;\s*)(\};)',
+              r'\1\tu32                                     type_value;\n\2',
+              src,
+              count=1,
+          )
+          src, n2 = re.subn(
+              r'(hash_for_each_possible_safe\(SUS_TYPE_HLIST,\s*tmp_entry,\s*tmp_hlist_node,\s*node,\s*type_value\)\s*\{\n)'
+              r'([\t ]*SUSFS_LOGE\([^\n]*\n[\t ]*[^\n]*\n[\t ]*err = -EINVAL;\n[\t ]*goto unlock;\n)'
+              r'([\t ]*\})',
+              lambda g: g.group(1)
+              + "\t\tif (tmp_entry->type_value == type_value) {\n"
+              + "\n".join("\t" + line for line in g.group(2).splitlines())
+              + "\n\t\t}\n"
+              + g.group(3),
+              src,
+              count=1,
+          )
+          src, n3 = re.subn(
+              r'(\n[\t ]*)(hash_add_rcu\(SUS_TYPE_HLIST,\s*&new_entry->node,\s*type_value\);)',
+              r'\1new_entry->type_value = type_value;\1\2',
+              src,
+              count=1,
+          )
+          src, n4 = re.subn(
+              r'(hash_for_each_possible_rcu\(SUS_TYPE_HLIST,\s*entry,\s*node,\s*type_value\)\s*\{\n)[\t ]*return true;\n([\t ]*\})',
+              r'\1\t\tif (entry->type_value == type_value)\n\t\t\treturn true;\n\2',
+              src,
+              count=1,
+          )
+          if (n1, n2, n3, n4) != (1, 1, 1, 1) or src == orig:
+              print(f"❌ SUS_TYPE_HLIST 自动修补失败: counts={(n1, n2, n3, n4)}")
+              sys.exit(18)
+          open(path, "w", encoding="utf-8").write(src)
+          print("✅ 已为 fs/susfs.c 补上 SUS_TYPE_HLIST type_value 精确比对（susfs4ksu!28）")
+          SUSFSEOF
+            fi
           fi
 
           if [ "$KMI" == "android13-5.15" ] && [ "$SUBLEVEL" -lt 123 ]; then
@@ -1198,6 +1485,23 @@ jobs:
             kcfg_set "CONFIG_NETFILTER_XT_TARGET_REJECT=y"
             kcfg_set "CONFIG_NETFILTER_XT_TARGET_LOG=y"
             kcfg_set "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
+
+            # 资源限制：--cpus / --pids-limit。
+            # 这两个会改动调度与 cgroup 结构体，进而改变大量导出符号的 CRC，
+            # 目录 `Documentation/Kernel-Configuration.md` 明确说明「无补丁可覆盖」：
+            # 开启后必须把 vendor_boot / vendor_dlkm / system_dlkm 里的模块
+            # 全部用同一份源码重编并一起刷入，否则原厂模块拒绝加载、开机重启。
+            # 所以默认关闭，用 DS_LIMITS 显式打开。
+            if [ "${{ github.event.inputs.DS_LIMITS }}" = "true" ]; then
+              echo "⚠️ DroidSpaces: 启用 CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS（--cpus / --pids-limit）"
+              echo "⚠️ 这两项会改 kABI，必须同时刷入重编的 vendor 模块，否则开机重启"
+              kcfg_set "CONFIG_CFS_BANDWIDTH=y"
+              kcfg_set "CONFIG_CGROUP_PIDS=y"
+            else
+              echo "ℹ️ DroidSpaces: 未启用 CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS"
+              echo "   → Requirements 的 cpu_limit、pids_limit 两项会显示 ✗（--cpus / --pids-limit 不可用）"
+              echo "   → 需要时把 DS_LIMITS 设为 true；开了必须同时刷 vendor 模块"
+            fi
           fi
 
           # IPSET & IPv6_NAT & TTL配置*
@@ -1548,15 +1852,46 @@ jobs:
           KPN_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches/kpn"
           OUT_DIR="${GITHUB_WORKSPACE}/kernel_workspace/kernel_platform/out/Final-Image-Find"
           cd "${OUT_DIR}"
+          ORIG_SIZE=$(stat -c '%s' ./Image)
+          set +e
           if [ "${{ github.event.inputs.KPM }}" = "KPM" ]; then
-            cp "${KPM_DIR}/patch_linux" .
-            chmod +x patch_linux
-            ./patch_linux
+            # SukiSU_patch/kpm/patch_linux 自 2026-10-18 起因 CMake 配置期判断 bug
+            # 仅嵌入了 1 字节空 kpimg 占位符（0x10 字节、version 0，见 SukiSU_patch#15），
+            # 修补后内核在 paging_init 触发未定义指令异常，导致系统与 Recovery 均无法启动。
+            # 同目录的 kptools-linux + kpimg 是完整镜像，调用参数与 SukiSU_KernelPatch_patch/patch/main.cpp 一致。
+            if [ -f "${KPM_DIR}/kptools-linux" ] && [ -s "${KPM_DIR}/kpimg" ]; then
+              cp "${KPM_DIR}/kptools-linux" "${KPM_DIR}/kpimg" .
+              chmod +x ./kptools-linux
+              ./kptools-linux -p -s 123 -i ./Image -k ./kpimg -o ./oImage > kpm_patch.log 2>&1
+              PATCH_RC=$?
+            else
+              cp "${KPM_DIR}/patch_linux" .
+              chmod +x patch_linux
+              ./patch_linux > kpm_patch.log 2>&1
+              PATCH_RC=$?
+            fi
           else
             cp "${KPN_DIR}/kptools-linux" "${KPN_DIR}/kpimg-linux" .
             chmod +x ./kptools-linux
-            ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage
+            ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage > kpm_patch.log 2>&1
+            PATCH_RC=$?
           fi
+          set -e
+          cat kpm_patch.log
+          if [ "${PATCH_RC:-1}" -ne 0 ] || [ ! -s ./oImage ]; then
+            echo "❌ KPX 修补失败（exit=${PATCH_RC:-1}），未生成有效 oImage"
+            exit 17
+          fi
+          if grep -qE 'kpimg version:[[:space:]]*0([[:space:]]|$)|kpimg:[[:space:]]*0x[0-9a-fA-F]+,0x10(,|[[:space:]]|$)' kpm_patch.log; then
+            echo "❌ 检测到空的 kpimg 占位符（version 0 / size 0x10，见 SukiSU_patch#15），修补后的内核无法开机，已中止！"
+            exit 17
+          fi
+          NEW_SIZE=$(stat -c '%s' ./oImage)
+          if [ "$NEW_SIZE" -le "$ORIG_SIZE" ]; then
+            echo "❌ 修补后 oImage 体积异常（原 ${ORIG_SIZE} -> 新 ${NEW_SIZE} 字节），疑似 kpimg 未正确写入，已中止！"
+            exit 17
+          fi
+          echo "✅ KPX 修补校验通过：Image ${ORIG_SIZE} -> ${NEW_SIZE} 字节"
           mv -f oImage Image
           cp Image "${GITHUB_WORKSPACE}/AnyKernel3/Image"
 
